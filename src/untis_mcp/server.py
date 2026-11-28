@@ -125,6 +125,20 @@ class ExamsInput(BaseModel):
     )
 
 
+class OfficeHoursInput(BaseModel):
+    """Input for fetching teacher consultation hours (Sprechstunden)."""
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    query_date: Optional[str] = Field(
+        default=None,
+        description="Date (YYYY-MM-DD). Defaults to today.",
+    )
+    teacher_filter: Optional[str] = Field(
+        default=None,
+        description="Optional substring filter for teacher name or email.",
+    )
+
+
 # ── Tools ───────────────────────────────────────────────────────
 
 
@@ -232,7 +246,10 @@ async def get_timetable(params: TimetableInput, ctx: Context) -> str:
 
     try:
         data = await client.get_timetable_enriched(pid, ptype, start, end)
-        substitutions = await client.get_substitutions(start, end)
+        try:
+            substitutions = await client.get_substitutions(start, end)
+        except Exception:
+            substitutions = []
         return _format_json({
             "timetable": data["periods"],
             "substitutions": substitutions,
@@ -703,6 +720,67 @@ async def daily_report(ctx: Context) -> str:
     ))
 
     return "\n".join(parts)
+
+
+@mcp.tool(
+    name="untis_get_parent_days",
+    annotations={
+        "title": "Get Parent-Teacher Days (Elternsprechtag)",
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": True,
+    },
+)
+async def get_parent_days(ctx: Context) -> str:
+    """Fetch active Elternsprechtag / Sprechtag events, booked time slots, and teaching teachers.
+
+    Returns:
+        str: JSON with parent-teacher days, booked appointments (time, teacher, subjects, room),
+             and teaching teachers with request/appointment flags.
+    """
+    client = _get_client(ctx)
+    try:
+        data = await client.get_parent_days()
+        return _format_json(data)
+    except Exception as e:
+        return f"Error fetching parent days: {e}"
+
+
+@mcp.tool(
+    name="untis_get_office_hours",
+    annotations={
+        "title": "Get Teacher Office Hours (Sprechstunden)",
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": True,
+    },
+)
+async def get_office_hours(params: OfficeHoursInput, ctx: Context) -> str:
+    """Fetch regular teacher consultation hours (Sprechstunden), contact emails, and active registrations.
+
+    Args:
+        params: Optional query_date (YYYY-MM-DD) and teacher_filter substring.
+
+    Returns:
+        str: JSON with teacher consultation hours and registrations.
+    """
+    client = _get_client(ctx)
+    q_date = params.query_date or date.today().isoformat()
+    try:
+        data = await client.get_office_hours(q_date)
+        if params.teacher_filter:
+            needle = params.teacher_filter.lower()
+            data["hours"] = [
+                h for h in data.get("hours", [])
+                if needle in (h.get("teacherFullName") or "").lower()
+                or needle in (h.get("teacher") or "").lower()
+                or needle in (h.get("email") or "").lower()
+            ]
+        return _format_json(data)
+    except Exception as e:
+        return f"Error fetching office hours: {e}"
 
 
 # ── Entry point ─────────────────────────────────────────────────

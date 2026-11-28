@@ -6,6 +6,7 @@ with the WebUntis platform via two protocols:
 - REST/WebAPI for homework, absences, messages
 """
 
+import re
 import time
 from typing import Any
 
@@ -39,6 +40,12 @@ class WebUntisClient:
         self._jwt_token: str | None = None
         self._rpc_id: int = 0
         self._http: httpx.AsyncClient | None = None
+        self._web_http: httpx.AsyncClient | None = None
+        self._web_expiry: float = 0
+        self._web_jwt: str | None = None
+        self._web_csrf_header: str = "X-CSRF-TOKEN"
+        self._web_csrf_token: str | None = None
+        self._web_tenant_id: str | None = None
 
         # Children (for parent accounts, personType=12)
         self._students: list[dict[str, Any]] = []
@@ -159,6 +166,8 @@ class WebUntisClient:
         """Close the HTTP client."""
         if self._http and not self._http.is_closed:
             await self._http.aclose()
+        if self._web_http and not self._web_http.is_closed:
+            await self._web_http.aclose()
 
     @property
     def person_id(self) -> int | None:
@@ -366,8 +375,17 @@ class WebUntisClient:
                 su, te, ro, kl = [], [], [], []
                 for ref in p.get("elements", []):
                     etype, eid = ref["type"], ref["id"]
+                    org_id = ref.get("orgId", 0)
                     elem = elem_lookup.get((etype, eid), {})
-                    entry = {"id": eid, "name": elem.get("name", "?"), "longName": elem.get("longName", "")}
+                    org_elem = elem_lookup.get((etype, org_id), {}) if org_id and org_id != eid else {}
+                    entry = {
+                        "id": eid,
+                        "name": elem.get("name", "?"),
+                        "longName": elem.get("longName", ""),
+                        "orgId": org_id,
+                        "orgName": org_elem.get("name", ""),
+                        "orgLongName": org_elem.get("longName", ""),
+                    }
                     if etype == 3:    # subject
                         su.append(entry)
                     elif etype == 2:  # teacher
@@ -395,3 +413,197 @@ class WebUntisClient:
 
         periods.sort(key=lambda x: (x.get("date", 0), x.get("startTime", 0)))
         return {"periods": periods, "elements": elem_lookup}
+
+    # ── Web-UI Session & Extended Endpoints (Sprechtag / OfficeHours) ──
+
+    async def _web_client(self) -> httpx.AsyncClient:
+        if self._web_http is None or self._web_http.is_closed:
+            self._web_http = httpx.AsyncClient(
+                follow_redirects=True,
+                timeout=30.0,
+                headers={"User-Agent": "Mozilla/5.0"},
+            )
+        return self._web_http
+
+    async def _web_login(self) -> None:
+        """Authenticate via WebUntis web form to obtain CSRF, Tenant-Id, and JWT."""
+        client = await self._web_client()
+        await client.get(f"{self._base_url}/?school={self.school}")
+        login_resp = await client.post(
+            f"{self._base_url}/j_spring_security_check",
+            data={
+                "school": self.school,
+                "j_username": self.username,
+                "j_password": self.password,
+                "token": "",
+            },
+            headers={"Accept": "application/json"},
+        )
+        login_resp.raise_for_status()
+
+        idx_resp = await client.get(f"{self._base_url}/index.do")
+        idx_resp.raise_for_status()
+        csrf_hdr = re.search(r"""csrfHeader['"]:\s*['"]([^'"]+)['"]""", idx_resp.text)
+        csrf_tok = re.search(r"""csrfToken['"]:\s*['"]([^'"]+)['"]""", idx_resp.text)
+        tenant_id = re.search(r"""tenantId['"]:\s*['"]([^'"]+)['"]""", idx_resp.text)
+
+        self._web_csrf_header = csrf_hdr.group(1) if csrf_hdr else "X-CSRF-TOKEN"
+        self._web_csrf_token = csrf_tok.group(1) if csrf_tok else None
+        self._web_tenant_id = (
+            tenant_id.group(1)
+            if tenant_id
+            else client.cookies.get("Tenant-Id")
+        )
+
+        tok_resp = await client.get(f"{self._base_url}/api/token/new")
+        tok_resp.raise_for_status()
+        self._web_jwt = tok_resp.text.strip().strip('"')
+        self._web_expiry = time.time() + SESSION_LIFETIME
+
+    async def _ensure_web_session(self) -> None:
+        if not self._web_csrf_token or time.time() >= self._web_expiry:
+            await self._web_login()
+
+    async def _jsonrpc_web(self, service: str, method: str, params: list[Any]) -> Any:
+        """Call a WebUntis /jsonrpc_web/<service> endpoint with CSRF + Tenant-Id."""
+        await self._ensure_web_session()
+        client = await self._web_client()
+        headers: dict[str, str] = {
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+        }
+        if self._web_csrf_token:
+            headers[self._web_csrf_header] = self._web_csrf_token
+        if self._web_tenant_id:
+            headers["Tenant-Id"] = self._web_tenant_id
+
+        payload = {
+            "id": int(self._next_rpc_id()),
+            "method": method,
+            "params": params,
+            "jsonrpc": "2.0",
+        }
+        url = f"{self._base_url}/jsonrpc_web/{service}"
+        resp = await client.post(url, headers=headers, json=payload)
+        if resp.status_code in (401, 403):
+            await self._web_login()
+            if self._web_csrf_token:
+                headers[self._web_csrf_header] = self._web_csrf_token
+            if self._web_tenant_id:
+                headers["Tenant-Id"] = self._web_tenant_id
+            resp = await client.post(url, headers=headers, json=payload)
+
+        resp.raise_for_status()
+        body = resp.json()
+        if "error" in body and body["error"]:
+            err = body["error"]
+            raise WebUntisAPIError(
+                f"jsonrpc_web error {err.get('code', -1)}: {err.get('message', 'Unknown error')}"
+            )
+        return body.get("result")
+
+    async def get_parent_days(self) -> list[dict[str, Any]]:
+        """Fetch Elternsprechtag / Sprechtag events, booked slots, and teaching teachers."""
+        await self._ensure_web_session()
+        client = await self._web_client()
+        headers = {"Accept": "application/json"}
+        if self._web_jwt:
+            headers["Authorization"] = f"Bearer {self._web_jwt}"
+
+        dash_resp = await client.get(
+            f"{self._base_url}/api/rest/view/v1/parent-teacher-day/dashboard",
+            headers=headers,
+        )
+        if dash_resp.status_code == 401:
+            await self._web_login()
+            if self._web_jwt:
+                headers["Authorization"] = f"Bearer {self._web_jwt}"
+            dash_resp = await client.get(
+                f"{self._base_url}/api/rest/view/v1/parent-teacher-day/dashboard",
+                headers=headers,
+            )
+        dash_resp.raise_for_status()
+        dtos = dash_resp.json().get("parentTeacherDayDashboardDtos", [])
+
+        results: list[dict[str, Any]] = []
+        for dto in dtos:
+            day_id = dto.get("id")
+            appointments: list[dict[str, Any]] = []
+            teaching_teachers: list[dict[str, Any]] = []
+
+            if day_id is not None:
+                slots = await self._jsonrpc_web(
+                    "jsonParentsDayService", "getParentTimeSlots", [day_id, -1]
+                )
+                for slot in (slots or []):
+                    appt = slot.get("appointment")
+                    if not appt:
+                        continue
+                    appointments.append({
+                        "appointmentId": appt.get("id"),
+                        "date": slot.get("date"),
+                        "startTime": slot.get("startTime"),
+                        "endTime": slot.get("endTime"),
+                        "teacherId": appt.get("teacherId"),
+                        "teacherName": appt.get("teacherName", ""),
+                        "subjects": appt.get("subjects", []),
+                        "roomName": appt.get("roomName", ""),
+                        "students": [
+                            {
+                                "id": s.get("id"),
+                                "name": s.get("name", ""),
+                                "klasse": s.get("klasse", {}).get("name", ""),
+                            }
+                            for s in appt.get("students", [])
+                        ],
+                        "teacherIsAbsent": appt.get("teacherIsAbsent", False),
+                        "isEditable": appt.get("isEditableByActiveUser", False),
+                    })
+
+                reg_data = await self._jsonrpc_web(
+                    "jsonParentsDayService", "getParentsRegistrationData", [day_id, -1]
+                )
+                for t in (reg_data or {}).get("teachers", []):
+                    t_data = t.get("data", {})
+                    is_teaching = any(
+                        bool(v.get("isTeachingStudent"))
+                        for v in t_data.values()
+                        if isinstance(v, dict)
+                    )
+                    if is_teaching or t.get("hasAppointment") or t.get("hasTeacherRequest") or t.get("hasParentRequest"):
+                        teaching_teachers.append({
+                            "id": t.get("id"),
+                            "shortName": t.get("displayName", ""),
+                            "subjects": t.get("subjects", ""),
+                            "hasAppointment": t.get("hasAppointment", False),
+                            "numberOfAppointments": t.get("numberOfAppointments", 0),
+                            "hasTeacherRequest": t.get("hasTeacherRequest", False),
+                            "hasParentRequest": t.get("hasParentRequest", False),
+                        })
+
+            results.append({
+                "id": day_id,
+                "title": dto.get("title", ""),
+                "startDateTime": dto.get("startDateTime", ""),
+                "endDateTime": dto.get("endDateTime", ""),
+                "endOfRegistrationDateTime": dto.get("endOfRegistrationDateTime", ""),
+                "enrolled": dto.get("enrolled", 0),
+                "status": dto.get("status", ""),
+                "appointments": appointments,
+                "teachingTeachers": teaching_teachers,
+            })
+
+        return results
+
+    async def get_office_hours(self, query_date: str) -> dict[str, Any]:
+        """Fetch regular teacher consultation hours (Sprechstunden) and registrations."""
+        untis_date = self._to_untis_date(query_date)
+        hours_resp = await self._rest_get(
+            "/api/public/officehours/hours", {"date": untis_date}
+        )
+        reg_resp = await self._rest_get("/api/public/officehours/registrations")
+        return {
+            "date": query_date,
+            "hours": hours_resp.get("data", []) if isinstance(hours_resp, dict) else [],
+            "registrations": reg_resp.get("data", []) if isinstance(reg_resp, dict) else [],
+        }
