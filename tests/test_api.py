@@ -240,3 +240,134 @@ class TestRestEndpoints:
         assert result == {"data": []}
 
         await authed_client.close()
+
+
+class TestWebUiExtended:
+    """Test Sprechtag and OfficeHours web-UI endpoints."""
+
+    @respx.mock
+    @pytest.mark.asyncio
+    async def test_get_parent_days_fetches_dashboard_and_slots(self):
+        client = WebUntisClient("test.webuntis.com", "test-school", "user", "pass")
+
+        respx.get("https://test.webuntis.com/WebUntis/").mock(
+            return_value=httpx.Response(200, text="ok")
+        )
+        respx.post("https://test.webuntis.com/WebUntis/j_spring_security_check").mock(
+            return_value=httpx.Response(200, json={"state": "SUCCESS"})
+        )
+        respx.get("https://test.webuntis.com/WebUntis/index.do").mock(
+            return_value=httpx.Response(
+                200,
+                text='{"csrfHeader":"X-CSRF-TOKEN","csrfToken":"csrf123","tenantId":"tenant456"}',
+            )
+        )
+        respx.get("https://test.webuntis.com/WebUntis/api/token/new").mock(
+            return_value=httpx.Response(200, text='"web-jwt"')
+        )
+        respx.get(
+            "https://test.webuntis.com/WebUntis/api/rest/view/v1/parent-teacher-day/dashboard"
+        ).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "parentTeacherDayDashboardDtos": [
+                        {
+                            "id": 19,
+                            "title": "Sprechtag 2026",
+                            "startDateTime": "2026-11-27T14:30:00",
+                            "endDateTime": "2026-11-27T19:00:00",
+                            "endOfRegistrationDateTime": "2026-11-26T12:00:00",
+                            "enrolled": 1,
+                            "status": "PARENT_STUDENT_TEACHERSELECTION_OR_APPOINTMENTSELECTION",
+                        }
+                    ]
+                },
+            )
+        )
+
+        def rpc_web_handler(request):
+            assert request.headers.get("X-CSRF-TOKEN") == "csrf123"
+            assert request.headers.get("Tenant-Id") == "tenant456"
+            body = json.loads(request.content)
+            if body["method"] == "getParentTimeSlots":
+                assert body["params"] == [19, -1]
+                return httpx.Response(
+                    200,
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": body["id"],
+                        "result": [
+                            {
+                                "date": 20261127,
+                                "startTime": 1605,
+                                "endTime": 1610,
+                                "appointment": {
+                                    "id": 99,
+                                    "teacherId": 76,
+                                    "teacherName": "Jane Doe",
+                                    "subjects": ["M"],
+                                    "roomName": "101",
+                                    "students": [{"id": 1001, "name": "Max", "klasse": {"name": "1A"}}],
+                                    "teacherIsAbsent": False,
+                                    "isEditableByActiveUser": True,
+                                },
+                            }
+                        ],
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": body["id"],
+                    "result": {
+                        "teachers": [
+                            {
+                                "id": 76,
+                                "displayName": "DOE",
+                                "subjects": "M",
+                                "hasAppointment": True,
+                                "numberOfAppointments": 1,
+                                "data": {"1001": {"isTeachingStudent": True}},
+                            }
+                        ]
+                    },
+                },
+            )
+
+        respx.post(
+            "https://test.webuntis.com/WebUntis/jsonrpc_web/jsonParentsDayService"
+        ).mock(side_effect=rpc_web_handler)
+
+        days = await client.get_parent_days()
+        assert len(days) == 1
+        assert days[0]["id"] == 19
+        assert len(days[0]["appointments"]) == 1
+        assert days[0]["appointments"][0]["teacherName"] == "Jane Doe"
+        assert len(days[0]["teachingTeachers"]) == 1
+
+        await client.close()
+
+    @respx.mock
+    @pytest.mark.asyncio
+    async def test_get_office_hours_returns_hours_and_registrations(self):
+        client = WebUntisClient("test.webuntis.com", "test-school", "user", "pass")
+        client._session_id = "SID"
+        client._session_expiry = 9999999999.0
+        client._jwt_token = "jwt"
+
+        respx.get(
+            "https://test.webuntis.com/WebUntis/api/public/officehours/hours",
+            params={"date": "20261123"},
+        ).mock(return_value=httpx.Response(200, json={"data": [{"teacher": "Smith", "email": "smith@example.com"}]}))
+        respx.get(
+            "https://test.webuntis.com/WebUntis/api/public/officehours/registrations",
+        ).mock(return_value=httpx.Response(200, json={"data": []}))
+
+        res = await client.get_office_hours("2026-11-23")
+        assert res["date"] == "2026-11-23"
+        assert len(res["hours"]) == 1
+        assert res["registrations"] == []
+
+        await client.close()
